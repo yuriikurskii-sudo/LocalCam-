@@ -1,0 +1,467 @@
+package com.exa
+
+app/src/main/java/com/example/localcam/network
+
+
+
+
+
+mple.localcam.network
+
+
+​import android.util.Log
+
+
+import io.ktor.server.application.*
+
+
+import io.ktor.server.cio.*
+
+
+import io.ktor.server.engine.*
+
+
+import io.ktor.server.routing.*
+
+
+import io.ktor.server.websocket.*
+
+
+import io.ktor.websocket.*
+
+
+import kotlinx.coroutines.*
+
+
+import kotlinx.coroutines.channels.consumeEach
+
+
+import okhttp3.*
+
+
+import org.json.JSONObject
+
+
+import java.time.Duration
+
+
+​interface SignalingListener {
+
+
+fun onClientConnected()
+
+
+fun onOfferReceived(sdp: String)
+
+
+fun onAnswerReceived(sdp: String)
+
+
+fun onIceCandidateReceived(sdpMid: String, sdpMLineIndex: Int, candidate: String)
+
+
+fun onDisconnected(reason: String)
+
+
+}
+
+
+​class CameraSignalingServer(
+
+
+private val port: Int = 8080,
+
+
+private val listener: SignalingListener
+
+
+) {
+
+
+private var server: ApplicationEngine? = null
+
+
+private var activeSession: DefaultWebSocketServerSession? = null
+
+
+private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+
+​fun start() {
+
+
+scope.launch {
+
+
+try {
+
+
+server = embeddedServer(CIO, port = port, host = "0.0.0.0") {
+
+
+install(WebSockets) {
+
+
+pingPeriod = Duration.ofSeconds(15)
+
+
+timeout = Duration.ofSeconds(30)
+
+
+maxFrameSize = Long.MAX_VALUE
+
+
+masking = false
+
+
+}
+
+
+routing {
+
+
+webSocket("/") {
+
+
+Log.d("SignalingServer", "Монитор подключился!")
+
+
+activeSession = this
+
+
+withContext(Dispatchers.Main) {
+
+
+listener.onClientConnected()
+
+
+}
+
+
+​try {
+
+
+incoming.consumeEach { frame ->
+
+
+if (frame is Frame.Text) {
+
+
+handleIncomingJson(frame.readText())
+
+
+}
+
+
+}
+
+
+} catch (e: Exception) {
+
+
+Log.e("SignalingServer", "Ошибка соединения: ${e.message}")
+
+
+} finally {
+
+
+activeSession = null
+
+
+withContext(Dispatchers.Main) {
+
+
+listener.onDisconnected("Монитор отключился")
+
+
+}
+
+
+}
+
+
+}
+
+
+}
+
+
+}.start(wait = true)
+
+
+} catch (e: Exception) {
+
+
+Log.e("SignalingServer", "Не удалось запустить сервер: ${e.message}")
+
+
+withContext(Dispatchers.Main) {
+
+
+listener.onDisconnected("Ошибка сервера: ${e.message}")
+
+
+}
+
+
+}
+
+
+}
+
+
+}
+
+
+​fun sendMessage(json: JSONObject) {
+
+
+scope.launch {
+
+
+try {
+
+
+activeSession?.send(Frame.Text(json.toString()))
+
+
+} catch (e: Exception) {
+
+
+Log.e("SignalingServer", "Ошибка отправки: ${e.message}")
+
+
+}
+
+
+}
+
+
+}
+
+
+​private suspend fun handleIncomingJson(text: String) {
+
+
+try {
+
+
+val json = JSONObject(text)
+
+
+withContext(Dispatchers.Main) {
+
+
+when (json.optString("type")) {
+
+
+"answer" -> listener.onAnswerReceived(json.getString("sdp"))
+
+
+"ice" -> listener.onIceCandidateReceived(
+
+
+json.getString("sdpMid"),
+
+
+json.getInt("sdpMLineIndex"),
+
+
+json.getString("candidate")
+
+
+)
+
+
+}
+
+
+}
+
+
+} catch (e: Exception) {
+
+
+Log.e("SignalingServer", "Ошибка разбора JSON: ${e.message}")
+
+
+}
+
+
+}
+
+
+​fun stop() {
+
+
+scope.launch {
+
+
+try {
+
+
+activeSession?.close()
+
+
+server?.stop(500, 1000)
+
+
+} catch (_: Exception) {
+
+
+}
+
+
+}
+
+
+}
+
+
+}
+
+
+​class MonitorSignalingClient(
+
+
+private val serverUrl: String,
+
+
+private val listener: SignalingListener
+
+
+) {
+
+
+private val client = OkHttpClient.Builder()
+
+
+.pingInterval(Duration.ofSeconds(15))
+
+
+.build()
+
+
+private var webSocket: WebSocket? = null
+
+
+private val mainScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+
+​fun connect() {
+
+
+val request = Request.Builder().url(serverUrl).build()
+
+
+webSocket = client.newWebSocket(request, object : WebSocketListener() {
+
+
+override fun onOpen(webSocket: WebSocket, response: Response) {
+
+
+mainScope.launch { listener.onClientConnected() }
+
+
+}
+
+
+​override fun onMessage(webSocket: WebSocket, text: String) {
+
+
+try {
+
+
+val json = JSONObject(text)
+
+
+mainScope.launch {
+
+
+when (json.optString("type")) {
+
+
+"offer" -> listener.onOfferReceived(json.getString("sdp"))
+
+
+"ice" -> listener.onIceCandidateReceived(
+
+
+json.getString("sdpMid"),
+
+
+json.getInt("sdpMLineIndex"),
+
+
+json.getString("candidate")
+
+
+)
+
+
+}
+
+
+}
+
+
+} catch (e: Exception) {
+
+
+Log.e("SignalingClient", "Ошибка JSON: ${e.message}")
+
+
+}
+
+
+}
+
+
+​override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+
+
+mainScope.launch { listener.onDisconnected("Соединение закрыто") }
+
+
+}
+
+
+​override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+
+
+mainScope.launch { listener.onDisconnected("Ошибка сети: ${t.message}") }
+
+
+}
+
+
+})
+
+
+}
+
+
+​fun sendMessage(json: JSONObject) {
+
+
+webSocket?.send(json.toString())
+
+
+}
+
+
+​fun disconnect() {
+
+
+webSocket?.close(1000, "User disconnected")
+
+
+client.dispatcher.executorService.shutdown()
+
+
+}
+
+
+}
+
+
